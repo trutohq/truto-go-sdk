@@ -17,6 +17,8 @@ go get github.com/trutohq/truto-go-sdk
 import truto "github.com/trutohq/truto-go-sdk"
 ```
 
+Guide: <https://truto.one/docs/sdks/go>.
+
 ## Quick start
 
 ```go
@@ -63,7 +65,7 @@ for record, err := range contacts.Seq() {
 }
 ```
 
-Unified, Proxy and Custom API results depend on the integration, so they come back as `truto.Record` (`map[string]any`). Use `truto.Decode` to convert a record into your own type:
+Unified and Proxy API results depend on the integration, so they come back as `truto.Record` (`map[string]any`). Custom API calls return `*truto.RawResponse` (see [Custom API](#custom-api)). Use `truto.Decode` to convert a record into your own type:
 
 ```go
 type Contact struct {
@@ -144,7 +146,7 @@ Admin API types such as `truto.IntegratedAccountResponse`, `truto.SyncJobCreateR
 - **Union types** (for example `truto.DatastoreConfig`) hold raw JSON. Decode a specific shape with the `As...` methods, such as `cfg.AsDatastoreS3Config()`, and build one with `truto.DatastoreConfigFrom...`.
 - **Unknown JSON fields are ignored**, so new API fields don't break decoding.
 
-Resources that the spec doesn't describe yet use `truto.Record`. These are teams, users, sandbox integrated accounts, daemons, daemon jobs and runs, and some request bodies.
+Resources that the spec doesn't describe yet use `truto.Record`. These are teams, users, daemons, daemon jobs and runs, and some request bodies.
 
 Where the published spec doesn't match what the API returns, the fix lives in `spec/overlay.json`, an [OpenAPI Overlay](https://spec.openapis.org/overlay/v1.0.0) applied before generation. For example, resource-method `body` is typed as any JSON value, because some integrations send an array there. Header maps use `map[string]*string`, because a `null` value means "remove the inherited header".
 
