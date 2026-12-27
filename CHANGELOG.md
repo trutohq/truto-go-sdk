@@ -7,10 +7,10 @@ A write is no longer sent again when nobody knows whether the first one went thr
 **What changes for you**
 
 - A write (a create, update, delete, custom method, Custom API `POST`, `PUT`, `PATCH` or `DELETE`, MCP `tools/call` or batch request) goes out once after a 408, 502, 503, 504 or a broken connection. Before, it was sent up to 4 times. Your code now gets the error of the first attempt, sooner and more often.
-- That error matches the new `truto.ErrUnclearWrite`, and its text says "This write may have gone through, so the record may already exist. Check before you send it again." The same holds for a write that gets any other 5xx, times out, or gets a success answer that cannot be read. `errors.As` with `*truto.Error` and `errors.Is` with `ErrTimeout` work as before. Code that compares the whole error text will see the added words.
+- That error matches the new `truto.ErrUnclearWrite`, and its text says "This write may have gone through, so the record may already exist. Check before you send it again." The same holds for a write that gets any other 5xx, times out after it was connected, or gets a success answer that cannot be read. `errors.As` with `*truto.Error` and `errors.Is` with `ErrTimeout` work as before. Code that compares the whole error text will see the added words.
 - An `Idempotency-Key` does not change this. Truto keeps the first answer under the key for 24 hours, errors and a 429 too, so look the record up and then use a new key.
 - A 5xx added with `WithRetryStatusCodes` is retried for reads only.
-- An error body with `truto_write_result: "unclear"` is never retried, whatever its status, also for a read.
+- An error body with `truto_write_result: "unclear"` is not retried, whatever its status, also for a read, unless you set `WithSafeToRetry(true)`.
 - A 425 waits for its `Retry-After` header when there is one.
 - An error answer whose body breaks off keeps its status, and comes back as a `*truto.Error` with the part that arrived. Before, it was a network error, or `ErrTimeout`.
 - A request that Go refuses to send, such as one with a newline in the token, fails at once. Before, it was tried 4 times.
@@ -24,7 +24,7 @@ A write is no longer sent again when nobody knows whether the first one went thr
 **What stays**
 
 - Reads are retried as before. So are the `list`, `get` and `download` custom methods, and `initialize` and `tools/list` on an MCP server, which are sent as a `POST`.
-- Reads and writes are retried after a 409, 425 or 429, and when no connection was made at all. A call that makes several requests to the app can get a 429 for a later one, after an earlier one already wrote. The whole call is then retried. Use `WithNoRetry()` for a write that must never go out twice.
+- Reads and writes are retried after a 409, 425 or 429, and when no connection was made at all (refused, name not found, a failed TLS handshake). A call that makes several requests to the app can get a 429 for a later one, after an earlier one already wrote. The whole call is then retried. Use `WithNoRetry()` for a write that must never go out twice.
 
 ## 0.1.0 (2026-11-10)
 

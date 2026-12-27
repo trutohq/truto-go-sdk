@@ -96,7 +96,7 @@ func WithHTTPClient(c *http.Client) Option {
 
 // WithTimeout limits each attempt of a request. A timed-out attempt is not
 // retried; the call returns an error that matches ErrTimeout, and also
-// ErrUnclearWrite when it was a write.
+// ErrUnclearWrite when it was a write that had a connection.
 func WithTimeout(d time.Duration) Option {
 	return func(s *settings) { s.timeout = d }
 }

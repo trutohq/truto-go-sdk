@@ -12,7 +12,6 @@ import (
 	"net/http/httptrace"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -148,9 +147,10 @@ func (c *Client) do(ctx context.Context, req request, opts []Option) (*response,
 // whose body breaks off is still an answer: its status counts, and the body is
 // what arrived.
 func (c *Client) attempt(ctx context.Context, s settings, rules callRules, method, url string, payload []byte) (*http.Response, []byte, failure, error) {
-	var connected atomic.Bool
+	var trace connTrace
 	actx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		GetConn: func(string) { trace.asked.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { trace.got.Store(true) },
 	})
 	cancel := func() {}
 	if s.timeout > 0 {
@@ -196,7 +196,7 @@ func (c *Client) attempt(ctx context.Context, s settings, rules callRules, metho
 	if ctx.Err() != nil {
 		return nil, nil, failure{}, ctx.Err()
 	}
-	fail := networkFailure(err, connected.Load())
+	fail := networkFailure(err, s.httpClient, &trace)
 	if errors.Is(err, context.DeadlineExceeded) {
 		fail.final = true
 		return nil, nil, fail, fmt.Errorf("%w: %s %s after %s", ErrTimeout, method, url, s.timeout)

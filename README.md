@@ -131,7 +131,7 @@ case errors.As(err, &apiErr):
 
 `*truto.Error` carries the status code, the parsed body (`Body`), the raw body (`RawBody`) and the response headers.
 
-An error can match more than one case. A create that times out matches both `ErrUnclearWrite` and `ErrTimeout`, so check for `ErrUnclearWrite` first.
+An error can match more than one case. A create that times out after it was connected matches both `ErrUnclearWrite` and `ErrTimeout`, so check for `ErrUnclearWrite` first.
 
 ## Retries
 
@@ -140,7 +140,7 @@ An error can match more than one case. A create that times out matches both `Err
 | 429, 425 | retried | retried |
 | 409 | retried | retried |
 | 408, 502, 503, 504, a broken connection | retried | **sent once** |
-| No connection was made (refused, name not found) | retried | retried |
+| No connection was made (refused, name not found, a failed TLS handshake) | retried | retried |
 | Timeout | not retried | not retried |
 
 - A 429 waits for the `Retry-After` header (10s by default when the header is missing). A 425 waits for it when it is there.
@@ -153,12 +153,14 @@ After a 408, any 5xx, a timeout, a broken connection or a success answer that ca
 
 > This write may have gone through, so the record may already exist. Check before you send it again.
 
+A timeout before the connection was made does not match: nothing was sent.
+
 Look the record up first. If it is not there, send the call again.
 
 The error matches `ErrUnclearWrite` in these cases too:
 
 - An earlier attempt was unclear, and a later one got a clear answer.
-- The error body has `truto_write_result: "unclear"`. Such an answer is not retried, whatever its status, also for a read.
+- The error body has `truto_write_result: "unclear"`. Such an answer is not retried, whatever its status, also for a read, unless you set `WithSafeToRetry(true)`.
 
 When you cancel the context you get the context's own error, unchanged. The write may have gone through then too.
 

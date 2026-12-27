@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // When a failed call is sent again.
@@ -50,7 +51,7 @@ type failure struct {
 	// refused: net/http refused the request itself, so it never left and a
 	// second send would be refused too.
 	refused bool
-	// noConnection: no connection was made, so nothing was sent.
+	// noConnection: no connection was ready for use, so nothing was sent.
 	noConnection bool
 }
 
@@ -153,11 +154,27 @@ var refusedErrors = []string{
 	"http: no Host in request URL",
 }
 
-// networkFailure sorts the error of a request that got no answer. connected
-// says whether any connection was handed to the request: a custom client may
-// repeat by itself, so its last error alone does not show that nothing left.
-func networkFailure(err error, connected bool) failure {
-	if connected {
+// connTrace is what net/http reported about the connection of one request.
+type connTrace struct {
+	// asked: Go's own transport looked for a connection. It does not report
+	// this for a protocol that the caller registered on it.
+	asked atomic.Bool
+	// got: a connection was handed to the request at least once.
+	got atomic.Bool
+}
+
+// neverConnected reports whether the request got no connection for certain.
+// Only Go's own transport is trusted to report each connection.
+func (t *connTrace) neverConnected(c *http.Client) bool {
+	_, own := c.Transport.(*http.Transport)
+	return (own || c.Transport == nil) && t.asked.Load() && !t.got.Load()
+}
+
+// networkFailure sorts the error of a request that got no answer. A custom
+// client may repeat by itself, so its last error alone does not show that
+// nothing left.
+func networkFailure(err error, c *http.Client, trace *connTrace) failure {
+	if trace.got.Load() {
 		return failure{}
 	}
 	var op *net.OpError
@@ -172,5 +189,6 @@ func networkFailure(err error, connected bool) failure {
 			}
 		}
 	}
-	return failure{}
+	// A failed TLS handshake or a connect that ran out of time has other types.
+	return failure{noConnection: trace.neverConnected(c)}
 }

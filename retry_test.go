@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
 	"sync/atomic"
@@ -430,6 +433,88 @@ func TestRefusedConnectionIsRepeatedWithoutAWarning(t *testing.T) {
 	}
 }
 
+// A connection that fails before it is ready carried no request either.
+func TestFailedTLSHandshakeIsRepeatedWithoutAWarning(t *testing.T) {
+	var sent atomic.Int32
+	untrusted := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { sent.Add(1) }))
+	untrusted.Config.ErrorLog = log.New(io.Discard, "", 0)
+	untrusted.StartTLS()
+	defer untrusted.Close()
+
+	for what, url := range map[string]string{
+		"untrusted certificate":        untrusted.URL,
+		"hang-up during the handshake": "https://" + rawServer(t, func(c net.Conn) { c.Close() }),
+	} {
+		c := truto.NewClient("t", truto.WithBaseURL(url))
+		for _, k := range []call{create, get} {
+			retries := 0
+			wantClear(t, k.do(c, oneRetry, truto.WithOnRetry(func(truto.RetryInfo) { retries++ })))
+			if retries != 1 {
+				t.Errorf("%s, %s: %d retries, want 1", what, k.name, retries)
+			}
+		}
+	}
+	if n := sent.Load(); n != 0 {
+		t.Errorf("the server got %d requests, want 0", n)
+	}
+}
+
+// Out of time before the connection was ready: final, but nothing was sent.
+func TestTimeoutWhileConnectingGivesNoWarning(t *testing.T) {
+	addr := rawServer(t, func(net.Conn) {}) // never answers the handshake
+	c := truto.NewClient("t", truto.WithBaseURL("https://"+addr), truto.WithTimeout(100*time.Millisecond))
+	retries := 0
+	err := create.do(c, truto.WithOnRetry(func(truto.RetryInfo) { retries++ }))
+	wantClear(t, err)
+	if !errors.Is(err, truto.ErrTimeout) || retries != 0 {
+		t.Errorf("want ErrTimeout and no retries, got %v and %d", err, retries)
+	}
+}
+
+// Over HTTP/2 a connection is reported in another place of net/http.
+func TestBrokenHTTP2AnswerIsUnclear(t *testing.T) {
+	var sent atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("want HTTP/2, got %s", r.Proto)
+		}
+		sent.Add(1)
+		panic(http.ErrAbortHandler)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	c := truto.NewClient("t", truto.WithBaseURL(srv.URL), truto.WithHTTPClient(srv.Client()))
+	for want := int32(1); want <= 2; want++ { // a new connection, then a reused one
+		wantUnclear(t, create.do(c), false)
+		if n := sent.Load(); n != want {
+			t.Errorf("the server got %d requests, want %d", n, want)
+		}
+	}
+}
+
+// rawServer accepts connections and hands each to serve. It returns its
+// address.
+func rawServer(t *testing.T, serve func(net.Conn)) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { conn.Close() })
+			serve(conn)
+		}
+	}()
+	return l.Addr().String()
+}
+
 // net/http refuses these itself. Nothing leaves, and a repeat cannot help.
 func TestRequestThatCannotBeSent(t *testing.T) {
 	m, _ := answers(t)
@@ -568,5 +653,14 @@ func TestCustomTransport(t *testing.T) {
 	wantUnclear(t, create.do(c), false)
 	if n := f.sent.Load(); n != 1 {
 		t.Errorf("sent %d times", n)
+	}
+
+	// A protocol registered on Go's own transport reports no connection either.
+	f, own := &failingTransport{}, &http.Transport{}
+	own.RegisterProtocol("custom", f)
+	c = truto.NewClient("t", oneRetry, truto.WithBaseURL("custom://host"), truto.WithHTTPClient(&http.Client{Transport: own}))
+	wantUnclear(t, create.do(c), false)
+	if n := f.sent.Load(); n != 1 {
+		t.Errorf("registered protocol: sent %d times", n)
 	}
 }
