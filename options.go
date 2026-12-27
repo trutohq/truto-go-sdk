@@ -36,6 +36,7 @@ type settings struct {
 	maxRetries        int
 	defaultRetryAfter time.Duration
 	noRetry           bool
+	safeToRetry       *bool // nil: the call itself says whether it only reads
 	retryStatusCodes  []int
 	headers           http.Header
 	query             Params
@@ -94,12 +95,14 @@ func WithHTTPClient(c *http.Client) Option {
 }
 
 // WithTimeout limits each attempt of a request. A timed-out attempt is not
-// retried; the call returns an error that matches ErrTimeout.
+// retried; the call returns an error that matches ErrTimeout, and also
+// ErrUnclearWrite when it was a write that had a connection.
 func WithTimeout(d time.Duration) Option {
 	return func(s *settings) { s.timeout = d }
 }
 
-// WithMaxRetries sets how many times a failed request is retried.
+// WithMaxRetries sets how many times a failed request is retried. It does not
+// make a write safe to repeat: see WithSafeToRetry.
 func WithMaxRetries(n int) Option {
 	return func(s *settings) {
 		if n >= 0 {
@@ -114,18 +117,45 @@ func WithDefaultRetryAfter(d time.Duration) Option {
 	return func(s *settings) { s.defaultRetryAfter = d }
 }
 
-// WithNoRetry turns retries off.
+// WithNoRetry turns retries off, also after a 409, 425 or 429. Use it for a
+// write that must never go out twice: a call that makes several requests to the
+// app can get a 429 for a later one, after an earlier one already wrote.
 func WithNoRetry() Option {
 	return func(s *settings) { s.noRetry = true }
 }
 
+// WithSafeToRetry says whether a second send of the call does no harm. It
+// replaces the client's own rule, which repeats a read after every failure and
+// a write only after a 409, 425 or 429.
+//
+// Pass true for a write that may run twice, or for a custom endpoint that only
+// reads but is sent as a POST. On NewClient it makes every write repeat after a
+// 408, 502, 503, 504 or a broken connection too, and a record can then be made
+// twice.
+//
+// Pass false for a read that must not run twice, such as a custom GET endpoint
+// that changes something. The client then does not send it again. Go's net/http
+// still can: it repeats a GET by itself when a reused connection breaks before
+// an answer. Give the client a transport with DisableKeepAlives to rule that
+// out.
+func WithSafeToRetry(safe bool) Option {
+	return func(s *settings) { s.safeToRetry = &safe }
+}
+
 // WithRetryStatusCodes adds status codes that are retried, on top of
-// 408, 409, 425, 429, 502, 503 and 504.
+// 408, 409, 425, 429, 502, 503 and 504. A 5xx that you add is retried for
+// reads only, unless WithSafeToRetry(true) is set.
 func WithRetryStatusCodes(codes ...int) Option {
 	return func(s *settings) { s.retryStatusCodes = append(s.retryStatusCodes, codes...) }
 }
 
 // WithHeader adds a request header.
+//
+// An Idempotency-Key does not make the client repeat a write. Truto keeps the
+// first answer under the key for 24 hours, an error too, so look the record up
+// after an unclear answer and send the call again with a new key. Truto reads
+// the header on Unified and Proxy API calls that use POST or PATCH, and on
+// batch requests.
 func WithHeader(key, value string) Option {
 	return func(s *settings) {
 		if s.headers == nil {

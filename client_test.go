@@ -205,7 +205,8 @@ func TestRetryOn503(t *testing.T) {
 func TestRetryPostResendsBody(t *testing.T) {
 	m, c := newMock(t, func(w http.ResponseWriter, r *http.Request, call int) {
 		if call == 0 {
-			writeJSON(w, 502, nil)
+			w.Header().Set("Retry-After", "0.01")
+			writeJSON(w, 429, nil)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"id": "t1"})
