@@ -7,7 +7,7 @@ A write is no longer sent again when nobody knows whether the first one went thr
 **What changes for you**
 
 - A write (a create, update, delete, custom method, Custom API `POST`, `PUT`, `PATCH` or `DELETE`, MCP `tools/call` or batch request) goes out once after a 408, 502, 503, 504 or a broken connection. Before, it was sent up to 4 times. Your code now gets the error of the first attempt, sooner and more often.
-- That error matches the new `truto.ErrUnclearWrite`, and its text ends with "This write may have gone through, so the record may already exist. Check before you send it again." The same holds for a write that gets any other 5xx, times out, or gets a success answer that cannot be read. `errors.As` with `*truto.Error` and `errors.Is` with `ErrTimeout` work as before. Code that compares the whole error text will see the added words.
+- That error matches the new `truto.ErrUnclearWrite`, and its text says "This write may have gone through, so the record may already exist. Check before you send it again." The same holds for a write that gets any other 5xx, times out, or gets a success answer that cannot be read. `errors.As` with `*truto.Error` and `errors.Is` with `ErrTimeout` work as before. Code that compares the whole error text will see the added words.
 - An `Idempotency-Key` does not change this. Truto keeps the first answer under the key for 24 hours, errors and a 429 too, so look the record up and then use a new key.
 - A 5xx added with `WithRetryStatusCodes` is retried for reads only.
 - An error body with `truto_write_result: "unclear"` is never retried, whatever its status, also for a read.

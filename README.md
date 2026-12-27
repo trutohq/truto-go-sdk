@@ -149,7 +149,7 @@ An error can match more than one case. A create that times out matches both `Err
 
 ### A write that may have gone through
 
-After a 408, any 5xx, a timeout, a broken connection or a success answer that cannot be read, nobody knows whether the write went through. The client does not send it again, because that could make the record twice. The error matches `truto.ErrUnclearWrite`, and its text ends with:
+After a 408, any 5xx, a timeout, a broken connection or a success answer that cannot be read, nobody knows whether the write went through. The client does not send it again, because that could make the record twice. The error matches `truto.ErrUnclearWrite`, and its text says:
 
 > This write may have gone through, so the record may already exist. Check before you send it again.
 
