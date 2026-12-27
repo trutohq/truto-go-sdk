@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the SDK version, sent in the User-Agent header.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 const userAgent = "truto-go-sdk/" + Version
 
@@ -133,6 +133,9 @@ func (c *Client) Ping(ctx context.Context, opts ...Option) (*Ping, error) {
 
 // Do sends a request to any API path and decodes the JSON response into out
 // (which may be nil). Use it for endpoints the SDK does not wrap yet.
+//
+// Only GET, HEAD and OPTIONS count as reads here. For a POST that only reads,
+// pass WithSafeToRetry(true) to have it repeated after a 502 like a read.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any, opts ...Option) error {
 	resp, err := c.do(ctx, request{method: method, path: strings.TrimLeft(path, "/"), body: body}, opts)
 	if err != nil {
