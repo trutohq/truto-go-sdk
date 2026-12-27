@@ -32,6 +32,9 @@ func main() {
 	switch {
 	case truto.IsNotFound(err):
 		fmt.Println("not found")
+	case errors.Is(err, truto.ErrUnclearWrite):
+		// Only a write gets this one. Check before you send it again.
+		fmt.Println("the record may already exist")
 	case errors.Is(err, truto.ErrTimeout):
 		fmt.Println("timed out")
 	case errors.As(err, &apiErr):
