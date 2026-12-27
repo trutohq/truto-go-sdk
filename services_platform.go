@@ -236,7 +236,8 @@ func (s *WebhooksService) Delete(ctx context.Context, id string, opts ...Option)
 
 // Test sends a test event to a webhook.
 func (s *WebhooksService) Test(ctx context.Context, body WebhookTestRequest, opts ...Option) (*WebhookTestResponse, error) {
-	return sendJSON[WebhookTestResponse](ctx, s.c, http.MethodPost, "webhook/test", body, opts)
+	req := request{method: http.MethodPost, path: "webhook/test", body: body, noRecord: true}
+	return sendRequest[WebhookTestResponse](ctx, s.c, req, opts)
 }
 
 // DatastoresService manages datastores that sync jobs can write to.
@@ -303,7 +304,8 @@ func (s *ObservabilityDestinationsService) Delete(ctx context.Context, id string
 // Test sends a test event to the destination, optionally with new config and
 // secrets that are not saved.
 func (s *ObservabilityDestinationsService) Test(ctx context.Context, id string, body ObservabilityDestinationTestRequest, opts ...Option) (*ObservabilityDestinationTestResponse, error) {
-	return sendJSON[ObservabilityDestinationTestResponse](ctx, s.c, http.MethodPost, p("observability-destination", id, "test"), body, opts)
+	req := request{method: http.MethodPost, path: p("observability-destination", id, "test"), body: body, noRecord: true}
+	return sendRequest[ObservabilityDestinationTestResponse](ctx, s.c, req, opts)
 }
 
 // AnalyticsService reads usage analytics. Pass filters such as environment_id,

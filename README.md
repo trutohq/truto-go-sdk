@@ -43,7 +43,8 @@ Every method takes a `context.Context` first and accepts `Option`s last. Options
 | `WithQuery(truto.Params{...})` | Query parameters. Nested maps and slices are encoded the way the API expects (`filter[status]=open`, `ids[0]=a`). |
 | `WithTimeout(d)` | Time limit per attempt (default 30s). |
 | `WithMaxRetries(n)` / `WithNoRetry()` | Number of retries (default 3), or none. |
-| `WithRetryStatusCodes(codes...)` | Extra status codes to retry. |
+| `WithSafeToRetry(bool)` | Whether a second send does no harm. See [Retries](#retries). |
+| `WithRetryStatusCodes(codes...)` | Extra status codes to retry. An added 5xx is retried for reads only. |
 | `WithOnRetry(fn)` / `WithOnRateLimited(fn)` | Hooks called before a retry or a rate-limit wait. |
 | `WithHeader(k, v)` | Extra request header. |
 | `WithBaseURL(url)`, `WithHTTPClient(c)`, `WithDefaultRetryAfter(d)` | Client setup. |
@@ -120,6 +121,8 @@ _, err := client.IntegratedAccounts.Get(ctx, "missing")
 var apiErr *truto.Error
 switch {
 case truto.IsNotFound(err):          // also IsUnauthorized, IsRateLimited
+case errors.Is(err, truto.ErrUnclearWrite):
+	// The record may already exist. Look it up before you send the call again.
 case errors.Is(err, truto.ErrTimeout):
 case errors.As(err, &apiErr):
 	fmt.Println(apiErr.StatusCode, apiErr.Message(), apiErr.Body)
@@ -128,14 +131,64 @@ case errors.As(err, &apiErr):
 
 `*truto.Error` carries the status code, the parsed body (`Body`), the raw body (`RawBody`) and the response headers.
 
+An error can match more than one case. A create that times out matches both `ErrUnclearWrite` and `ErrTimeout`, so check for `ErrUnclearWrite` first.
+
 ## Retries
 
-These statuses are retried: 408, 409, 425, 429, 502, 503 and 504, plus any added with `WithRetryStatusCodes`. Network errors are also retried. Timeouts are not.
+| Answer | Reads | Writes |
+|---|---|---|
+| 429, 425 | retried | retried |
+| 409 | retried | retried |
+| 408, 502, 503, 504, a broken connection | retried | **sent once** |
+| No connection was made (refused, name not found) | retried | retried |
+| Timeout | not retried | not retried |
 
-- A 429 waits for the `Retry-After` header (10s by default when the header is missing).
-- Other retryable statuses wait with exponential backoff and jitter, starting at 500ms and capped at 10s.
+- A 429 waits for the `Retry-After` header (10s by default when the header is missing). A 425 waits for it when it is there.
+- Everything else waits with exponential backoff and jitter, starting at 500ms and capped at 10s.
+- **Reads** are `GET`, `HEAD` and `OPTIONS`, the `list`, `get` and `download` custom methods of the Unified and Proxy APIs, and `initialize` and `tools/list` on an MCP server. Every other call is a write, also a `POST` through `client.Do` or the Custom API that only reads.
 
-The request body is sent again on every attempt.
+### A write that may have gone through
+
+After a 408, any 5xx, a timeout, a broken connection or a success answer that cannot be read, nobody knows whether the write went through. The client does not send it again, because that could make the record twice. The error matches `truto.ErrUnclearWrite`, and its text ends with:
+
+> This write may have gone through, so the record may already exist. Check before you send it again.
+
+Look the record up first. If it is not there, send the call again.
+
+The error matches `ErrUnclearWrite` in these cases too:
+
+- An earlier attempt was unclear, and a later one got a clear answer.
+- The error body has `truto_write_result: "unclear"`. Such an answer is not retried, whatever its status, also for a read.
+
+When you cancel the context you get the context's own error, unchanged. The write may have gone through then too.
+
+### When a second send does no harm
+
+```go
+// Runs twice without harm: retried after a 502 too, like a read.
+client.Custom.Post(ctx, accountID, "reports/search", query, truto.WithSafeToRetry(true))
+
+// A GET that changes something: treated as a write.
+client.Custom.Get(ctx, accountID, "jobs/start", truto.WithSafeToRetry(false))
+```
+
+`WithSafeToRetry(true)` on `NewClient` retries every write as version 0.1.0 did, and a record can then be made twice.
+
+With `false`, the client sends a `GET` once. Go's `net/http` can still repeat a `GET` by itself when a reused connection breaks. To rule that out, pass a client whose transport has `DisableKeepAlives` set.
+
+### The limit of a retry after a 429 or 425
+
+A 429 or 425 usually turns the call away before anything is written. But a call that makes several requests to the app can get one for a later request, after an earlier one already wrote. The answer does not say so yet, so the whole call is retried. Use `WithNoRetry()` for a write that must never go out twice.
+
+### Idempotency-Key
+
+A key does not make the client retry a write. It makes a second record less likely when you send the call again. It does not rule one out:
+
+- Truto keeps the first answer under the key for 24 hours, errors too. A stored 502 or 429 comes back for each call with that key, so use a new key after one.
+- A second call that arrives while the first one still runs can run too.
+- Truto reads the key on Unified and Proxy API calls that use `POST` or `PATCH`, and on batch requests. It ignores the key on deletes, the Custom API and every other call.
+
+So after an unclear answer, look the record up first. If it is not there, send the call with a new key.
 
 ## Typed models
 

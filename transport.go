@@ -9,9 +9,10 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
-	"slices"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,6 +21,10 @@ type request struct {
 	method string
 	path   string // without leading slash, already escaped
 	body   any    // JSON-encoded when non-nil
+	// read marks a call that changes nothing although it is not a GET.
+	read bool
+	// noRecord marks a call that makes no record, such as a test event.
+	noRecord bool
 }
 
 // response is a successful (2xx) response.
@@ -27,6 +32,8 @@ type response struct {
 	statusCode  int
 	contentType string
 	body        []byte
+	// advice is what an error about this answer must say about the write.
+	advice string
 }
 
 func (r *response) isJSON() bool { return strings.Contains(r.contentType, "json") }
@@ -38,10 +45,10 @@ func (r *response) decodeInto(out any) error {
 		return nil
 	}
 	if !r.isJSON() {
-		return fmt.Errorf("truto: expected a JSON response, got %q", r.contentType)
+		return markUnclear(fmt.Errorf("truto: expected a JSON response, got %q", r.contentType), r.advice)
 	}
 	if err := json.Unmarshal(r.body, out); err != nil {
-		return fmt.Errorf("truto: decoding response: %w", err)
+		return markUnclear(fmt.Errorf("truto: decoding response: %w", err), r.advice)
 	}
 	return nil
 }
@@ -75,37 +82,60 @@ func (c *Client) do(ctx context.Context, req request, opts []Option) (*response,
 		}
 	}
 
-	retryCodes := append(slices.Clone(baseRetryStatusCodes), s.retryStatusCodes...)
+	rules := rulesFor(req, s)
 	maxRetries := s.maxRetries
 	if s.noRetry {
 		maxRetries = 0
 	}
 
+	// unclear: this attempt or an earlier one may have made the record. A later
+	// clear answer does not take that back.
+	unclear := false
 	for attempt := 0; ; attempt++ {
-		resp, status, header, body, err := c.attempt(ctx, s, req.method, url, payload)
-		if err == nil && status >= 200 && status < 300 {
-			return &response{statusCode: status, contentType: header.Get("Content-Type"), body: body}, nil
+		resp, body, fail, err := c.attempt(ctx, s, rules, req.method, url, payload)
+		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// An answer nobody can read leaves a write as unclear as no answer.
+			unclear = unclear || rules.mayHaveWritten(failure{})
+			return &response{
+				statusCode:  resp.StatusCode,
+				contentType: resp.Header.Get("Content-Type"),
+				body:        body,
+				advice:      rules.advice(unclear),
+			}, nil
 		}
-		if err != nil {
-			// Timeouts and cancellations are final; other network errors retry.
-			if errors.Is(err, ErrTimeout) || ctx.Err() != nil || attempt >= maxRetries {
-				return nil, err
+		if err != nil && ctx.Err() != nil {
+			// The caller stopped the call: its own error, unchanged.
+			return nil, err
+		}
+		var apiErr *Error
+		if err == nil {
+			apiErr = newAPIError(req, resp, body)
+			fail = failure{status: resp.StatusCode, marked: saysUnclear(apiErr.Body)}
+		}
+		unclear = unclear || rules.mayHaveWritten(fail)
+
+		if attempt >= maxRetries || !rules.repeats(fail) {
+			if apiErr != nil {
+				apiErr.advice = rules.advice(unclear)
+				return nil, apiErr
 			}
-		} else if attempt >= maxRetries || !slices.Contains(retryCodes, status) {
-			return nil, newAPIError(req, resp, body)
+			return nil, markUnclear(err, rules.advice(unclear))
 		}
 
 		var wait time.Duration
-		if status == http.StatusTooManyRequests {
-			wait = retryAfter(header, s.defaultRetryAfter)
+		switch fail.status {
+		case http.StatusTooManyRequests:
+			wait = retryAfter(resp.Header, s.defaultRetryAfter)
 			if s.onRateLimited != nil {
 				s.onRateLimited(RateLimitInfo{RetryAfter: wait, RetryCount: attempt})
 			}
-		} else {
+		case http.StatusTooEarly:
+			wait = retryAfter(resp.Header, backoff(attempt))
+		default:
 			wait = backoff(attempt)
 		}
 		if s.onRetry != nil {
-			s.onRetry(RetryInfo{RetryCount: attempt + 1, StatusCode: status, Wait: wait})
+			s.onRetry(RetryInfo{RetryCount: attempt + 1, StatusCode: fail.status, Wait: wait})
 		}
 		if err := sleep(ctx, wait); err != nil {
 			return nil, err
@@ -113,12 +143,18 @@ func (c *Client) do(ctx context.Context, req request, opts []Option) (*response,
 	}
 }
 
-// attempt sends one HTTP request. On a transport error status is 0.
-func (c *Client) attempt(ctx context.Context, s settings, method, url string, payload []byte) (*http.Response, int, http.Header, []byte, error) {
-	actx := ctx
+// attempt sends one HTTP request. When it returns an error there is no whole
+// answer, and the failure says what is known about the request. An error answer
+// whose body breaks off is still an answer: its status counts, and the body is
+// what arrived.
+func (c *Client) attempt(ctx context.Context, s settings, rules callRules, method, url string, payload []byte) (*http.Response, []byte, failure, error) {
+	var connected atomic.Bool
+	actx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	cancel := func() {}
 	if s.timeout > 0 {
-		actx, cancel = context.WithTimeout(ctx, s.timeout)
+		actx, cancel = context.WithTimeout(actx, s.timeout)
 	}
 	defer cancel()
 
@@ -128,7 +164,7 @@ func (c *Client) attempt(ctx context.Context, s settings, method, url string, pa
 	}
 	hreq, err := http.NewRequestWithContext(actx, method, url, body)
 	if err != nil {
-		return nil, 0, nil, nil, fmt.Errorf("truto: building request: %w", err)
+		return nil, nil, failure{refused: true}, fmt.Errorf("truto: building request: %w", err)
 	}
 	for k, vs := range s.headers {
 		for _, v := range vs {
@@ -143,23 +179,44 @@ func (c *Client) attempt(ctx context.Context, s settings, method, url string, pa
 	if payload != nil && hreq.Header.Get("Content-Type") == "" {
 		hreq.Header.Set("Content-Type", "application/json")
 	}
+	if !rules.read {
+		stopReplay(hreq.Header)
+	}
 
 	resp, err := s.httpClient.Do(hreq)
 	if err == nil {
 		var data []byte
 		data, err = io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err == nil {
-			return resp, resp.StatusCode, resp.Header, data, nil
+		success := resp.StatusCode >= 200 && resp.StatusCode < 300
+		if err == nil || (!success && ctx.Err() == nil) {
+			return resp, data, failure{}, nil
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, 0, nil, nil, ctx.Err()
+		return nil, nil, failure{}, ctx.Err()
 	}
+	fail := networkFailure(err, connected.Load())
 	if errors.Is(err, context.DeadlineExceeded) {
-		return nil, 0, nil, nil, fmt.Errorf("%w: %s %s after %s", ErrTimeout, method, url, s.timeout)
+		fail.final = true
+		return nil, nil, fail, fmt.Errorf("%w: %s %s after %s", ErrTimeout, method, url, s.timeout)
 	}
-	return nil, 0, nil, nil, fmt.Errorf("truto: %s %s: %w", method, url, err)
+	return nil, nil, fail, fmt.Errorf("truto: %s %s: %w", method, url, err)
+}
+
+// saysUnclear reports whether an error body itself says that the write may have
+// gone through.
+func saysUnclear(body any) bool {
+	m, ok := body.(map[string]any)
+	return ok && m["truto_write_result"] == "unclear"
+}
+
+// markUnclear makes err match ErrUnclearWrite when there is advice to give.
+func markUnclear(err error, advice string) error {
+	if advice == "" {
+		return err
+	}
+	return &unclearWriteError{err: err, advice: advice}
 }
 
 func newAPIError(req request, resp *http.Response, body []byte) *Error {
@@ -225,7 +282,11 @@ func getJSON[T any](ctx context.Context, c *Client, path string, opts []Option) 
 }
 
 func sendJSON[T any](ctx context.Context, c *Client, method, path string, body any, opts []Option) (*T, error) {
-	resp, err := c.do(ctx, request{method: method, path: path, body: body}, opts)
+	return sendRequest[T](ctx, c, request{method: method, path: path, body: body}, opts)
+}
+
+func sendRequest[T any](ctx context.Context, c *Client, req request, opts []Option) (*T, error) {
+	resp, err := c.do(ctx, req, opts)
 	if err != nil {
 		return nil, err
 	}

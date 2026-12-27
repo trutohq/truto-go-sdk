@@ -2,6 +2,7 @@ package truto
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 )
@@ -57,7 +58,8 @@ func (s *UnifiedAPIService) Delete(ctx context.Context, r UnifiedResource, id st
 // CustomMethod calls a non-CRUD method of the resource (POST
 // /unified/{model}/{resource}/{method}). body may be nil.
 func (s *UnifiedAPIService) CustomMethod(ctx context.Context, r UnifiedResource, method string, body any, opts ...Option) (*Record, error) {
-	return sendJSON[Record](ctx, s.c, http.MethodPost, r.path(method), body, r.opts(opts))
+	req := request{method: http.MethodPost, path: r.path(method), body: body, read: isReadMethod(method)}
+	return sendRequest[Record](ctx, s.c, req, r.opts(opts))
 }
 
 // Meta describes one method of a unified resource for an integration: the
@@ -120,7 +122,8 @@ func (s *ProxyAPIService) Delete(ctx context.Context, r ProxyResource, id string
 // CustomMethod calls a non-CRUD method of the resource (POST
 // /proxy/{resource}/{method}). body may be nil.
 func (s *ProxyAPIService) CustomMethod(ctx context.Context, r ProxyResource, method string, body any, opts ...Option) (*Record, error) {
-	return sendJSON[Record](ctx, s.c, http.MethodPost, r.path(method), body, r.opts(opts))
+	req := request{method: http.MethodPost, path: r.path(method), body: body, read: isReadMethod(method)}
+	return sendRequest[Record](ctx, s.c, req, r.opts(opts))
 }
 
 // CustomAPIService calls Custom API endpoints you defined on an integration.
@@ -172,7 +175,19 @@ const MCPProtocolVersion = "2024-11-05"
 
 // Call sends a raw JSON-RPC payload.
 func (s *MCPService) Call(ctx context.Context, token string, payload any, opts ...Option) (*Record, error) {
-	return sendJSON[Record](ctx, s.c, http.MethodPost, p("mcp", token), payload, opts)
+	req := request{method: http.MethodPost, path: p("mcp", token), body: payload, read: isReadPayload(payload)}
+	return sendRequest[Record](ctx, s.c, req, opts)
+}
+
+// isReadPayload reports whether a JSON-RPC payload only reads. Every other
+// method, tools/call first of all, can change something.
+func isReadPayload(payload any) bool {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	var call struct{ Method string }
+	return json.Unmarshal(raw, &call) == nil && (call.Method == "initialize" || call.Method == "tools/list")
 }
 
 // Initialize starts an MCP session.
